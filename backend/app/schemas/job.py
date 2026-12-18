@@ -5,10 +5,21 @@ from typing import Literal, Optional
 
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
-    HttpUrl,
 )
+from typing_extensions import Annotated
+
+from app.core.url_validation import normalize_job_url, safe_job_url
+
+
+# Entrada (POST/PUT): só http/https válidos; vazio vira None; inválido -> 422.
+JobUrlInput = Annotated[Optional[str], BeforeValidator(normalize_job_url)]
+
+# Saída: um valor antigo inválido no banco vira None em vez de derrubar a
+# listagem inteira com erro 500.
+JobUrlOutput = Annotated[Optional[str], BeforeValidator(safe_job_url)]
 
 
 JobModality = Literal["Remoto", "Híbrido", "Presencial"]
@@ -27,7 +38,7 @@ class JobCreate(BaseModel):
     description: str = ""
 
     # Novos campos do Crawler
-    application_url: Optional[HttpUrl] = None
+    application_url: JobUrlInput = None
     external_id: Optional[str] = Field(
         default=None,
         max_length=255,
@@ -65,7 +76,7 @@ class JobUpdate(BaseModel):
     description: Optional[str] = None
 
     # Novos campos do Crawler
-    application_url: Optional[HttpUrl] = None
+    application_url: JobUrlInput = None
     external_id: Optional[str] = Field(
         default=None,
         max_length=255,
@@ -90,7 +101,7 @@ class JobResponse(BaseModel):
     description: Optional[str]
 
     # Novos campos do Crawler
-    application_url: Optional[HttpUrl] = None
+    application_url: JobUrlOutput = None
     external_id: Optional[str] = None
     discovered_at: Optional[datetime] = None
     origin: JobOrigin

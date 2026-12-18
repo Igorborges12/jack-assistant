@@ -1,6 +1,9 @@
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from app.db.database import Base, engine
@@ -56,6 +59,65 @@ app.add_middleware(
         "Content-Type",
     ],
 )
+
+
+# Erros de validação (422): mesmo formato do FastAPI, mas sem devolver o
+# valor recebido em campos sensíveis (senhas e token de cadastro nunca
+# aparecem em respostas nem em logs de proxy).
+SENSITIVE_FIELDS = {"password", "registration_token"}
+
+# Rotas que recebem credenciais: nenhum erro devolve o valor recebido
+# (o corpo pode chegar como lista, string ou JSON quebrado contendo a senha).
+CREDENTIAL_PATH_PREFIXES = ("/api/auth", "/api/users")
+
+
+def _matches_credential_prefix(path: str) -> bool:
+    return any(
+        path == prefix or path.startswith(prefix + "/")
+        for prefix in CREDENTIAL_PATH_PREFIXES
+    )
+
+
+def _is_credential_path(path: str, root_path: str = "") -> bool:
+    # Atrás de proxy (uvicorn --root-path /prefixo) o caminho pode chegar com
+    # o prefixo. Testa o caminho como veio e também sem o root_path, para não
+    # depender de a versão do Starlette incluí-lo ou não em scope["path"].
+    candidates = [path]
+    root = (root_path or "").rstrip("/")
+    if root and (path == root or path.startswith(root + "/")):
+        candidates.append(path[len(root):] or "/")
+    return any(_matches_credential_prefix(p) for p in candidates)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    hide_all_inputs = _is_credential_path(
+        request.url.path,
+        request.scope.get("root_path", ""),
+    )
+    errors = []
+    for error in exc.errors():
+        error = dict(error)
+        loc = error.get("loc") or ()
+        if (
+            hide_all_inputs
+            or any(part in SENSITIVE_FIELDS for part in loc)
+            or error.get("type") == "json_invalid"
+        ):
+            error.pop("input", None)
+            error.pop("ctx", None)
+        elif isinstance(error.get("input"), dict):
+            # Erro no corpo inteiro (ex.: campo obrigatório ausente): o input
+            # é o corpo, que pode conter a senha.
+            error["input"] = {
+                k: ("***" if k in SENSITIVE_FIELDS else v)
+                for k, v in error["input"].items()
+            }
+        errors.append(error)
+    return JSONResponse(
+        status_code=422,
+        content=jsonable_encoder({"detail": errors}),
+    )
 
 
 # Rotas da aplicação

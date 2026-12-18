@@ -4,6 +4,7 @@ from typing import Any, Dict, List
 
 from sqlalchemy.orm import Session
 
+from app.core.url_validation import safe_job_url
 from app.models.job import Job
 
 
@@ -86,7 +87,8 @@ def save_crawler_jobs(
                 status="new",
                 favorite=False,
                 description=item.get("description"),
-                application_url=item.get("url"),
+                # URL externa: só http/https válida; senão a vaga entra sem link
+                application_url=safe_job_url(item.get("url")),
                 external_id=external_id,
                 discovered_at=datetime.utcnow(),
                 origin="crawler",

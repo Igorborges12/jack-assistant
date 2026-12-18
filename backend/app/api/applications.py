@@ -1,7 +1,9 @@
 
+import logging
 from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.dependencies import get_current_user
@@ -16,10 +18,30 @@ from app.schemas.application import (
 )
 
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(
     prefix="/api/applications",
     tags=["Applications"],
 )
+
+DUPLICATE_APPLICATION_MESSAGE = (
+    "Você já registrou uma candidatura para esta vaga. "
+    "A candidatura existente foi mantida."
+)
+
+
+def _find_application(db: Session, user_id: int, job_id: int, lock: bool = False):
+    query = db.query(Application).filter(
+        Application.job_id == job_id,
+        Application.user_id == user_id,
+    )
+    if lock:
+        # Leitura com bloqueio: no InnoDB (REPEATABLE READ) lê a versão mais
+        # recente confirmada, e não o snapshot criado pela primeira leitura da
+        # transação (o SELECT de users feito pela autenticação).
+        query = query.with_for_update()
+    return query.first()
 
 
 # Lista as candidaturas do usuário autenticado
@@ -50,12 +72,20 @@ def create_application(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    # FOR UPDATE na vaga: no MySQL (InnoDB) trava a linha até o commit, e
+    # requisições simultâneas para a mesma vaga entram em fila. A verificação
+    # de duplicidade abaixo TAMBÉM precisa ser leitura com bloqueio: em
+    # REPEATABLE READ uma leitura comum usaria o snapshot tirado antes da
+    # espera e não veria a candidatura recém-confirmada pela outra requisição.
+    # O SQLite ignora a cláusula. A garantia definitiva é
+    # UNIQUE(user_id, job_id) — migration pendente.
     job = (
         db.query(Job)
         .filter(
             Job.id == data.job_id,
             Job.user_id == current_user.id,
         )
+        .with_for_update()
         .first()
     )
 
@@ -65,19 +95,10 @@ def create_application(
             detail="Vaga não encontrada",
         )
 
-    existing_application = (
-        db.query(Application)
-        .filter(
-            Application.job_id == data.job_id,
-            Application.user_id == current_user.id,
-        )
-        .first()
-    )
-
-    if existing_application is not None:
+    if _find_application(db, current_user.id, data.job_id, lock=True) is not None:
         raise HTTPException(
-            status_code=409,
-            detail="Já existe uma candidatura para esta vaga",
+            status_code=status.HTTP_409_CONFLICT,
+            detail=DUPLICATE_APPLICATION_MESSAGE,
         )
 
     application = Application(
@@ -87,7 +108,36 @@ def create_application(
     )
 
     db.add(application)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Corrida (ou constraint futura): não expõe a mensagem do banco.
+        db.rollback()
+        logger.warning(
+            "Candidatura recusada pelo banco (usuário %s, vaga %s)",
+            current_user.id,
+            data.job_id,
+        )
+        if _find_application(db, current_user.id, data.job_id) is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=DUPLICATE_APPLICATION_MESSAGE,
+            )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Não foi possível registrar a candidatura: a vaga foi "
+                "alterada ou removida. Atualize a página e tente novamente."
+            ),
+        )
+    except SQLAlchemyError:
+        db.rollback()
+        logger.exception("Erro inesperado ao registrar candidatura")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Não foi possível registrar a candidatura. Tente novamente.",
+        )
+
     db.refresh(application)
 
     return application

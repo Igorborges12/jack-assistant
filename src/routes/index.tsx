@@ -78,8 +78,10 @@ function LoginPage() {
           setError("E-mail ou senha incorretos.");
         } else if (err.status === 403) {
           setError("Esta conta está desativada.");
+        } else if (err.status === 429) {
+          setError("Muitas tentativas de login. Aguarde um minuto e tente novamente.");
         } else if (err.status === 422) {
-          setError("Verifique o formato do e-mail informado.");
+          setError("Verifique o e-mail e a senha informados.");
         } else {
           setError(
             "Não foi possível realizar o login. Tente novamente."

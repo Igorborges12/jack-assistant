@@ -1,19 +1,30 @@
 
+import logging
 from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.dependencies import get_current_user
 from app.db.database import get_db
+from app.models.application import Application
 from app.models.job import Job
 from app.models.user import User
 from app.schemas.job import JobCreate, JobUpdate, JobResponse
 
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(
     prefix="/api/jobs",
     tags=["Jobs"],
+)
+
+JOB_HAS_APPLICATIONS_MESSAGE = (
+    "Esta vaga não pode ser excluída porque possui candidaturas "
+    "associadas. Para removê-la, exclua antes as candidaturas "
+    "vinculadas."
 )
 
 
@@ -22,7 +33,7 @@ router = APIRouter(
 def prepare_job_data(data: dict) -> dict:
     prepared = data.copy()
 
-    # O Pydantic usa HttpUrl, mas o banco armazena texto.
+    # A URL já chega validada e normalizada (app/core/url_validation.py).
     if prepared.get("application_url") is not None:
         prepared["application_url"] = str(
             prepared["application_url"]
@@ -185,7 +196,43 @@ def delete_job(
             detail="Vaga não encontrada",
         )
 
-    db.delete(job)
-    db.commit()
+    # Sem CASCADE: uma vaga com candidaturas é preservada, junto com
+    # as candidaturas. Conta todas as candidaturas da vaga (a FK
+    # bloqueia a exclusão independentemente do dono da candidatura).
+    has_applications = (
+        db.query(Application.id)
+        .filter(Application.job_id == job.id)
+        .first()
+        is not None
+    )
+
+    if has_applications:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=JOB_HAS_APPLICATIONS_MESSAGE,
+        )
+
+    try:
+        db.delete(job)
+        db.commit()
+    except IntegrityError:
+        # Corrida: uma candidatura foi criada entre a verificação e o
+        # DELETE. A FK recusa; nada foi apagado.
+        db.rollback()
+        logger.warning(
+            "Exclusão da vaga %s recusada pela chave estrangeira",
+            job_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=JOB_HAS_APPLICATIONS_MESSAGE,
+        )
+    except SQLAlchemyError:
+        db.rollback()
+        logger.exception("Erro inesperado ao excluir a vaga %s", job_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Não foi possível excluir a vaga. Tente novamente.",
+        )
 
     return None
