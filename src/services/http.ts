@@ -11,9 +11,21 @@ export class ApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    /** Mensagem legível enviada pelo backend (campo `detail`), se houver. */
+    readonly detail: string | null = null,
   ) {
     super(message);
     this.name = "ApiError";
+  }
+}
+
+/** Lê o `detail` textual de uma resposta de erro do FastAPI, sem lançar. */
+export async function readErrorDetail(response: Response): Promise<string | null> {
+  try {
+    const body = (await response.json()) as { detail?: unknown };
+    return typeof body.detail === "string" && body.detail.trim() ? body.detail : null;
+  } catch {
+    return null;
   }
 }
 
@@ -34,8 +46,14 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
   });
 
   if (!response.ok) {
-    throw new ApiError(`Request to ${path} failed`, response.status);
+    throw new ApiError(
+      `Request to ${path} failed`,
+      response.status,
+      await readErrorDetail(response),
+    );
   }
+
+  if (response.status === 204) return undefined as T;
 
   return (await response.json()) as T;
 }

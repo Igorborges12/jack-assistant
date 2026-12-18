@@ -1,4 +1,4 @@
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
@@ -18,6 +18,7 @@ import { JOB_STATUS_LABEL, JobCard } from "@/components/JobCard";
 import { useDb } from "@/hooks/useDb";
 import { db } from "@/mocks/db";
 import { careerService } from "@/services";
+import { ApiError } from "@/services/http";
 import { jobsApi } from "@/services/jobsApi";
 import { applicationsApi } from "@/services/applicationsApi";
 import { formatDate } from "@/lib/format";
@@ -80,7 +81,22 @@ function getErrorMessage(error: unknown, fallback: string): string {
   return fallback;
 }
 
+// Exibida quando o backend recusa a exclusão (HTTP 409): a vaga tem
+// candidaturas e foi preservada, junto com as candidaturas.
+const JOB_HAS_APPLICATIONS_FALLBACK =
+  "Esta vaga não pode ser excluída porque possui candidaturas associadas. Para removê-la, exclua antes as candidaturas vinculadas.";
+
+function getDeleteJobErrorMessage(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.status === 409) return error.detail ?? JOB_HAS_APPLICATIONS_FALLBACK;
+    if (error.status === 404) return "Esta vaga não foi encontrada. Ela pode já ter sido excluída.";
+    if (error.status === 401) return "Sua sessão expirou. Entre novamente para excluir a vaga.";
+  }
+  return getErrorMessage(error, "Não foi possível excluir a vaga. Tente novamente.");
+}
+
 function CareerPage() {
+  const navigate = useNavigate();
   const jobs = useDb((state) => state.jobs);
   const applications = useDb((state) => state.applications);
   const companies = useDb((state) => state.companies);
@@ -211,7 +227,9 @@ function CareerPage() {
     } catch (error) {
       console.error("Erro ao criar candidatura:", error);
       toast.error(
-        "Não foi possível cadastrar a candidatura. Verifique se ela já existe.",
+        error instanceof ApiError && error.status === 409
+          ? (error.detail ?? "Você já registrou uma candidatura para esta vaga.")
+          : "Não foi possível cadastrar a candidatura. Verifique se ela já existe.",
       );
     } finally {
       creatingApplicationRef.current = false;
@@ -334,17 +352,25 @@ function CareerPage() {
     setDeletingJob(true);
 
     try {
+      // A vaga só sai da lista depois que o backend confirma (204).
       await careerService.deleteJob(deleting.id);
       toast.success("Vaga excluída do banco de dados.");
       setDeleting(null);
       setViewing(null);
     } catch (error) {
-      toast.error(
-        getErrorMessage(
-          error,
-          "Não foi possível excluir a vaga. Tente novamente.",
-        ),
-      );
+      const conflict = error instanceof ApiError && error.status === 409;
+      const unauthorized = error instanceof ApiError && error.status === 401;
+      toast.error(getDeleteJobErrorMessage(error), conflict ? { duration: 8000 } : {});
+      // 409: recusa definitiva, fecha a confirmação; a vaga continua na lista.
+      if (conflict) setDeleting(null);
+      // 401: sessão expirada ou token inválido. Encerra a sessão local e volta
+      // ao login, como o logout do Sidebar. A vaga não foi alterada.
+      if (unauthorized) {
+        window.localStorage.removeItem("paios.token");
+        setDeleting(null);
+        setViewing(null);
+        void navigate({ to: "/", replace: true });
+      }
     } finally {
       deletingRef.current = false;
       setDeletingJob(false);

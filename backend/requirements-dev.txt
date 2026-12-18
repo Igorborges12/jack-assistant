@@ -1,0 +1,4 @@
+-r requirements.txt
+
+# Testes (SQLite em memoria; nunca conectam ao MySQL)
+pytest==8.3.5

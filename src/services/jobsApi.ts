@@ -1,5 +1,5 @@
 
-import { API_BASE_URL, request } from "./http";
+import { request } from "./http";
 import type { Job } from "@/types";
 
 // Estrutura de uma vaga retornada pelo FastAPI
@@ -103,26 +103,10 @@ export const jobsApi = {
   },
 
   // DELETE /api/jobs/{id}
+  // 204: excluída. 409: a vaga possui candidaturas e foi preservada.
+  // Em erro, lança ApiError (com status e detail do backend).
   async remove(id: string): Promise<void> {
-    const token = window.localStorage.getItem("paios.token");
-
-    const response = await fetch(
-      `${API_BASE_URL}/jobs/${id}`,
-      {
-        method: "DELETE",
-        headers: {
-          ...(token
-            ? { Authorization: `Bearer ${token}` }
-            : {}),
-        },
-      }
-    );
-
-    if (!response.ok) {
-      throw new Error(
-        `Não foi possível excluir a vaga. Erro ${response.status}.`
-      );
-    }
+    await request<void>(`/jobs/${id}`, { method: "DELETE" });
   },
 
   // PUT /api/jobs/{id} - Alternar favorito

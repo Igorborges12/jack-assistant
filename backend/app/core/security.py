@@ -11,6 +11,20 @@ def hash_password(password: str) -> str:
 def verify_password(password: str, hashed_password: str) -> bool:
     return password_hash.verify(password, hashed_password)
 
+
+# Hash de uma senha aleatória, gerado uma vez por processo. Usado para gastar o
+# mesmo tempo de verificação quando o e-mail não existe.
+_DUMMY_HASH = None
+
+
+def verify_password_dummy(password: str) -> None:
+    global _DUMMY_HASH
+    if _DUMMY_HASH is None:
+        import secrets
+
+        _DUMMY_HASH = password_hash.hash(secrets.token_urlsafe(32))
+    password_hash.verify(password, _DUMMY_HASH)
+
 import os
 from datetime import datetime, timedelta, timezone
 

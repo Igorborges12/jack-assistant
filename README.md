@@ -145,6 +145,71 @@ pixel-perfect/
 
 Os status representam o estágio geral do projeto. Algumas funcionalidades implementadas ainda podem exigir melhorias, testes ou integração completa com a interface.
 
+## Segurança e configuração do backend
+
+Variáveis de ambiente adicionais (opcionais):
+
+| Variável | Padrão | Efeito |
+|---|---|---|
+| `REGISTRATION_ENABLED` | desabilitado | `true` habilita `POST /api/users`. Desabilitado, o cadastro responde 403. |
+| `REGISTRATION_TOKEN` | vazio | Se definido, o cadastro exige o mesmo valor no campo `registration_token`. |
+
+Regras aplicadas:
+
+- Senha de cadastro com 8 a 128 caracteres, armazenada só como hash Argon2. Respostas 422 não devolvem a senha.
+- Login limitado a 5 tentativas/min por IP + e-mail e 20/min por IP; cadastro a 3/h por IP (HTTP 429).
+- **Limitação em memória**: vale por processo. Com vários workers ou instâncias, cada um conta separado, e reiniciar zera os contadores. Não é proteção distribuída; para isso use Redis ou o proxy reverso. O IP é o da conexão (`X-Forwarded-For` não é considerado).
+- URLs de vagas: só `http`/`https`, sem usuário/senha embutidos; inválidas são recusadas (422) na API e descartadas no crawler.
+- Vaga com candidaturas não é excluída (HTTP 409); nada é apagado em cascata.
+- Candidatura duplicada para a mesma vaga retorna 409.
+
+### Testes do backend
+
+```bash
+cd backend
+venv/Scripts/python -m pip install -r requirements-dev.txt
+venv/Scripts/python -m pytest
+```
+
+Os testes usam SQLite em memória: `tests/conftest.py` define `DATABASE_URL=sqlite://` antes de importar a aplicação e aborta se o engine não for SQLite.
+
+## Ambiente de teste (banco `jack_test`)
+
+Para testes manuais sem tocar no banco real `jack_db`:
+
+1. Crie o banco `jack_test` e um usuário MySQL **sem nenhum privilégio em `jack_db`**.
+2. Crie `backend/.env.test` (já ignorado pelo Git). Regras do arquivo:
+   - só são aceitas as variáveis `JACK_ENV`, `DATABASE_URL`, `JWT_SECRET_KEY`, `JWT_ALGORITHM`, `JWT_ACCESS_TOKEN_EXPIRE_MINUTES`, `REGISTRATION_ENABLED` e `REGISTRATION_TOKEN`;
+   - nenhum valor pode ficar vazio (no Windows, uma variável vazia é apagada e o `.env` real preencheria o valor);
+   - `JACK_ENV`, `DATABASE_URL` e `JWT_SECRET_KEY` são obrigatórias; o `JWT_SECRET_KEY` precisa ter **pelo menos 32 caracteres** e ser **diferente** do `.env` real e do que estiver definido no terminal. O script localiza o `.env` real pela mesma busca do `load_dotenv()` do backend (a partir das pastas `app/db` e `app/core`, subindo até a raiz do disco: sem `backend/.env`, vale um `.env` de uma pasta acima), lê com o mesmo `python-dotenv` e compara sem exibir nenhum valor; os caminhos comparados são mostrados. Para gerar um: `venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(48))"`;
+   - cada variável aparece uma única vez;
+   - comentários só em linhas próprias, começando com `#` (comentário no fim da linha é recusado);
+   - aspas são opcionais, mas precisam estar dos dois lados do valor.
+
+   ```
+   JACK_ENV=test
+   DATABASE_URL=mysql+pymysql://USUARIO:SENHA_URL_ENCODED@localhost:3306/jack_test?charset=utf8mb4
+   JWT_SECRET_KEY=um_segredo_diferente_do_ambiente_real
+   JWT_ALGORITHM=HS256
+   JWT_ACCESS_TOKEN_EXPIRE_MINUTES=60
+   ```
+
+3. Valide e inicie **sempre pelo script** (as variáveis valem só para esse processo):
+
+   ```powershell
+   cd backend
+   powershell -ExecutionPolicy Bypass -File .\scripts\start-test-backend.ps1 -CheckOnly
+   powershell -ExecutionPolicy Bypass -File .\scripts\start-test-backend.ps1
+   ```
+
+   Se nenhum `.env` for encontrado por essa busca, o script avisa que o `JWT_SECRET_KEY` não pôde ser comparado. O script também recusa rodar se `PYTHONPATH` ou `PYTHONHOME` estiverem definidas no terminal (elas mudariam o código Python carregado); remova-as da sessão com `Remove-Item env:PYTHONPATH`.
+
+   O script recusa iniciar se o arquivo não existir, se faltar `JACK_ENV=test` ou `DATABASE_URL`, se o banco não for exatamente `jack_test` (ou a URL citar `jack_db`), se o host não for o MySQL local ou se a porta 8000 já estiver em uso. O banco é conferido sem conectar.
+
+4. Inicie o frontend na porta liberada no CORS: `npm run dev -- --port 8081 --strictPort`.
+
+Proteções no backend (`app/db/database.py`): com `JACK_ENV=test`, `DATABASE_URL` é obrigatória e precisa apontar para o MySQL **local** no banco `jack_test`, sem parâmetros que troquem o banco. Hosts aceitos, escritos exatamente assim: `localhost`, `127.0.0.1` ou `[::1]` (qualquer porta); variantes como `LOCALHOST`, `localhost.`, `127.1` ou host vazio são recusadas. Em `development`, `production` ou sem `JACK_ENV`, o host não é restringido; a recusa ocorre antes de criar o engine. Valores de `JACK_ENV` aceitos: `test`, `development`, `production` ou ausente; qualquer outro valor impede a inicialização. Os testes automatizados (`pytest`) usam sempre SQLite e ignoram `JACK_ENV`.
+
 ## Objetivos futuros
 
 O desenvolvimento do Jack busca evoluir a plataforma para um assistente capaz de executar fluxos de trabalho completos, integrar serviços externos e oferecer recomendações personalizadas.
