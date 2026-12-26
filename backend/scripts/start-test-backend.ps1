@@ -14,6 +14,9 @@
 
     Com -CheckOnly executa os passos 1 a 5 e para, sem iniciar nada.
 
+    Com -NoRealEnv o script nao le o .env real e os processos Python que ele
+    inicia rodam com uma guarda (veja o parametro e os limites dela).
+
 .PARAMETER EnvFile
     Arquivo de ambiente. Padrao: .env.test na pasta backend.
 
@@ -39,10 +42,54 @@
 .PARAMETER CheckOnly
     So valida (arquivo, banco e porta); nao inicia o backend.
 
+.PARAMETER NoRealEnv
+    Modo de teste sem o .env real: este script nao abre, nao le e nao
+    compara backend\.env nem backend\.env.local, e os processos Python que
+    ele inicia rodam com uma guarda que recusa abri-los pelas APIs Python
+    monitoradas.
+      - JWT_SECRET_KEY NAO e comparado com o .env real (aviso); continua
+        comparado com o valor ja definido no terminal;
+      - -EnvFile precisa ser exatamente backend\.env.test (relativo ou
+        absoluto, / ou \, qualquer caixa). Recusa outra pasta ou outro nome,
+        ~, * ? " < > |, prefixos \\?\ \\.\ \??\, rede, raiz sem letra de
+        unidade, : fora da letra da unidade (fluxo alternativo, C:relativo)
+        e componente terminado em ponto ou espaco;
+      - o arquivo e aberto duas vezes, sempre sem seguir links e so com
+        compartilhamento de leitura: uma para conferir (e fechar) e outra
+        para conferir de novo e ler. Em cada abertura o proprio handle
+        precisa ser de arquivo em disco, sem atributo de pasta ou ponto de
+        reparse, com um unico nome (NumberOfLinks = 1) e com caminho final
+        igual a backend\.env.test (recusa juncao ou link nas pastas acima e
+        unidade substituta). O conteudo e lido pelo mesmo handle conferido
+        na segunda abertura. Recusa tambem se outro programa estiver com o
+        arquivo aberto para escrita ou exclusao;
+      - a validacao do banco e o uvicorn rodam com scripts\env_guard.py
+        instalado antes de qualquer modulo do backend. Pelas APIs do
+        Python, recusa abrir, copiar, renomear ou mover .env, .env.* e
+        nomes curtos 8.3; criar link com os.link, os.symlink ou
+        _winapi.CreateJunction (com qualquer nome); criar processo
+        (subprocess, os.system, os.spawn*, os.exec*, os.startfile,
+        multiprocessing, _winapi.CreateProcess); e carregar um .env* com
+        ctypes.CDLL. Via ctypes, recusa obter as funcoes nativas de abrir,
+        copiar, mover, substituir, ligar, abrir por ID e carregar arquivos
+        e de criar processo listadas em scripts\env_guard.py (inclusive
+        system/_spawn*/_exec* da biblioteca C), GetProcAddress,
+        LdrGetProcedureAddress e obtencao por ordinal. Na validacao, recusa
+        tambem connect/sendto de rede. A validacao so passa com todos os
+        contadores da protecao em zero;
+      - limites: a guarda e um audit hook no proprio processo Python, nao um
+        sandbox. Nao ve leituras feitas por codigo nativo, nao cobre COM
+        nem funcoes do shell ou outras funcoes nativas fora da lista, nao
+        cobre DNS nem bind e pode ser desativada por codigo malicioso no
+        mesmo processo. Serve contra leituras acidentais do .env real;
+      - nao aceita -RealEnvFile nem -DotenvCallers.
+    Sem este parametro o comportamento e o de sempre.
+
 .EXAMPLE
     cd backend
     .\scripts\start-test-backend.ps1 -CheckOnly
     .\scripts\start-test-backend.ps1
+    .\scripts\start-test-backend.ps1 -NoRealEnv -CheckOnly
 #>
 [CmdletBinding()]
 param(
@@ -51,7 +98,8 @@ param(
     [int]$Port = 8000,
     [string]$RealEnvFile = '',
     [string]$DotenvCallers = '',
-    [switch]$CheckOnly
+    [switch]$CheckOnly,
+    [switch]$NoRealEnv
 )
 
 Set-StrictMode -Version 2
@@ -87,13 +135,15 @@ $AllowedKeys = @(
 # tira aspas externas. Recusa: nome nao permitido, valor vazio (no Windows,
 # variavel vazia e APAGADA e o .env real preencheria o valor) e comentario no
 # fim da linha, aspa sem par e variavel repetida. Nunca exibe valores: as
-# mensagens citam so linha e nome.
-function Read-EnvFile([string]$Path) {
+# mensagens citam so linha e nome. Com -Lines, analisa o texto ja lido (o
+# arquivo nao e aberto de novo); as regras sao as mesmas.
+function Read-EnvFile([string]$Path, [string[]]$Lines = $null) {
     $vars = [ordered]@{}
     $seenAt = @{}
     $n = 0
     $file = Split-Path $Path -Leaf
-    foreach ($line in [System.IO.File]::ReadAllLines($Path)) {
+    if ($null -eq $Lines) { $Lines = [System.IO.File]::ReadAllLines($Path) }
+    foreach ($line in $Lines) {
         $n++
         $t = $line.Trim()
         if ($t -eq '' -or $t.StartsWith('#')) { continue }
@@ -131,7 +181,220 @@ function Read-EnvFile([string]$Path) {
     $vars
 }
 
+# -NoRealEnv: -EnvFile precisa ser exatamente backend\.env.test. A analise e so
+# de texto (nada e consultado no disco antes da comparacao): recusa formas que
+# o Windows trataria como outro arquivo (fluxo alternativo, ponto/espaco
+# final, prefixos \\?\ \\.\ \??\, rede) e o ~ (o .NET expandiria nomes curtos
+# consultando o disco). Devolve o caminho completo normalizado.
+function Resolve-NoRealEnvFile([string]$Text, [string]$Backend) {
+    $reason = $null
+    $colon = -1
+    $t = $Text.Replace('/', '\')
+    if (-not $Text.Trim()) { $reason = 'caminho vazio' }
+    elseif ($t.StartsWith('\')) {
+        $reason = 'prefixo \\?\, \\.\ ou \??\, caminho de rede ou raiz sem letra de unidade'
+    }
+    elseif ($Text.IndexOfAny([char[]]@('~', '*', '?', '"', '<', '>', '|', [char]0)) -ge 0) {
+        $reason = 'caracteres nao permitidos (~ * ? " < > | ou nulo)'
+    }
+    else {
+        $colon = $t.IndexOf(':')
+        if ($colon -ge 0 -and ($colon -ne 1 -or -not [char]::IsLetter($t[0]) -or $t.Length -lt 3 -or $t[2] -ne '\' -or $t.IndexOf(':', 2) -ge 0)) {
+            $reason = 'dois-pontos fora da letra da unidade (fluxo alternativo ou caminho relativo a unidade)'
+        }
+        foreach ($part in $t.Split('\')) {
+            if ($part -and $part -ne '.' -and $part -ne '..' -and ($part.EndsWith('.') -or $part.EndsWith(' '))) {
+                $reason = 'componente do caminho terminado em ponto ou espaco'
+            }
+        }
+    }
+    if (-not $reason) {
+        if ($colon -eq 1) { $combined = $t }
+        else {
+            $base = (Get-Location -PSProvider FileSystem).ProviderPath
+            if ($base.Contains('~')) { $reason = 'a pasta atual usa nome curto (~); use um caminho absoluto' }
+            $combined = [System.IO.Path]::Combine($base, $t)
+        }
+    }
+    if (-not $reason -and $Backend.Contains('~')) {
+        $reason = 'a pasta do backend esta escrita com nome curto (~); execute o script pelo caminho completo'
+    }
+    if ($reason) {
+        Stop-WithError ('-NoRealEnv: -EnvFile recusado: {0}. Use o arquivo backend\.env.test.' -f $reason)
+    }
+    $full = [System.IO.Path]::GetFullPath($combined)
+    $expected = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($Backend, '.env.test'))
+    if (-not [string]::Equals($full, $expected, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Stop-WithError ('-NoRealEnv: -EnvFile precisa ser exatamente {0} (recebido: {1}).' -f $expected, $full)
+    }
+    $expected
+}
+
+# -NoRealEnv: funcoes do kernel32 declaradas em tempo de execucao com
+# System.Reflection.Emit. Nao usa Add-Type (que executaria o csc.exe) nem
+# nenhum outro processo. So e montado no modo -NoRealEnv.
+$NoRealEnvNative = $null
+function Add-NoRealEnvPInvoke($TypeBuilder, [string]$Name, [Type]$Return, [Type[]]$Params) {
+    $dllImport = [System.Runtime.InteropServices.DllImportAttribute]
+    $method = $TypeBuilder.DefineMethod($Name, 'Public, Static, PinvokeImpl, HideBySig', $Return, $Params)
+    $fields = [System.Reflection.FieldInfo[]]@($dllImport.GetField('SetLastError'), $dllImport.GetField('CharSet'), $dllImport.GetField('ExactSpelling'))
+    $values = [object[]]@($true, [System.Runtime.InteropServices.CharSet]::Unicode, $true)
+    $attr = New-Object System.Reflection.Emit.CustomAttributeBuilder($dllImport.GetConstructor([Type[]]@([string])), [object[]]@('kernel32.dll'), $fields, $values)
+    $method.SetCustomAttribute($attr)
+}
+function Get-NoRealEnvNative {
+    if ($script:NoRealEnvNative) { return $script:NoRealEnvNative }
+    $asmName = New-Object System.Reflection.AssemblyName('JackNoRealEnvNative')
+    $asm = [AppDomain]::CurrentDomain.DefineDynamicAssembly($asmName, [System.Reflection.Emit.AssemblyBuilderAccess]::Run)
+    $tb = $asm.DefineDynamicModule('JackNoRealEnvNative').DefineType('JackNoRealEnvNative.Kernel32', 'Public, Sealed, Abstract, Class')
+    $h = [Microsoft.Win32.SafeHandles.SafeFileHandle]
+    Add-NoRealEnvPInvoke $tb 'CreateFileW' $h @([string], [uint32], [uint32], [IntPtr], [uint32], [uint32], [IntPtr])
+    Add-NoRealEnvPInvoke $tb 'GetFileType' ([uint32]) @($h)
+    Add-NoRealEnvPInvoke $tb 'GetFileInformationByHandle' ([bool]) @($h, [byte[]])
+    Add-NoRealEnvPInvoke $tb 'GetFinalPathNameByHandleW' ([uint32]) @($h, [byte[]], [uint32], [uint32])
+    $script:NoRealEnvNative = $tb.CreateType()
+    $script:NoRealEnvNative
+}
+
+# -NoRealEnv: abre o .env.test UMA vez pelo nome e decide tudo pelo handle
+# aberto (sem janela entre conferir e abrir):
+#   - CreateFileW com FILE_FLAG_OPEN_REPARSE_POINT (nao segue link simbolico
+#     nem juncao; sem FILE_FLAG_BACKUP_SEMANTICS uma pasta nao abre) e
+#     compartilhamento so de leitura (ninguem escreve, renomeia ou apaga o
+#     arquivo enquanto ele esta aberto);
+#   - GetFileType: precisa ser arquivo em disco;
+#   - GetFileInformationByHandle: recusa pasta ou ponto de reparse e
+#     NumberOfLinks diferente de 1 (hard link);
+#   - GetFinalPathNameByHandleW: o caminho real precisa ser o esperado (recusa
+#     juncao/link nas pastas acima, unidade substituta e nome curto).
+# Devolve o SafeFileHandle aberto; quem chama fecha.
+function Open-NoRealEnvFile([string]$Path) {
+    $k32 = Get-NoRealEnvNative
+    $genericRead = [uint32]2147483648        # GENERIC_READ (0x80000000)
+    $shareRead = [uint32]1                   # FILE_SHARE_READ
+    $openExisting = [uint32]3                # OPEN_EXISTING
+    $flags = [uint32](2097152 + 134217728)   # FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN
+    $handle = $k32::CreateFileW($Path, $genericRead, $shareRead, [IntPtr]::Zero, $openExisting, $flags, [IntPtr]::Zero)
+    $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    if ($handle.IsInvalid) {
+        $handle.Dispose()
+        if ($err -eq 2 -or $err -eq 3) {
+            Stop-WithError ("arquivo de ambiente nao encontrado: {0}. Crie-o conforme o README (secao 'Ambiente de teste')." -f $Path)
+        }
+        if ($err -eq 32) {
+            Stop-WithError ('-NoRealEnv: {0} esta aberto por outro programa para escrita ou exclusao (erro 32); feche-o e tente de novo.' -f $Path)
+        }
+        if ($err -eq 5) {
+            Stop-WithError ('-NoRealEnv: {0} nao pode ser aberto como arquivo comum (erro 5, acesso negado: pasta, juncao ou arquivo protegido).' -f $Path)
+        }
+        Stop-WithError ('-NoRealEnv: nao foi possivel abrir {0} (erro {1}).' -f $Path, $err)
+    }
+    # Daqui em diante o handle e valido: qualquer recusa ou excecao o fecha no
+    # finally. So quando todas as verificacoes passam a posse vai para quem
+    # chamou ($owned), e o finally nao o fecha.
+    $reason = $null
+    $owned = $false
+    try {
+        $info = New-Object byte[] 52             # BY_HANDLE_FILE_INFORMATION
+        $pathBuf = New-Object byte[] 4096        # 2048 caracteres UTF-16
+        if ($k32::GetFileType($handle) -ne 1) {  # FILE_TYPE_DISK
+            $reason = '{0} nao e um arquivo em disco.' -f $Path
+        }
+        elseif (-not $k32::GetFileInformationByHandle($handle, $info)) {
+            $reason = 'nao foi possivel conferir {0} pelo arquivo aberto (erro {1}).' -f $Path, [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        }
+        else {
+            $attributes = [BitConverter]::ToUInt32($info, 0)    # dwFileAttributes
+            $links = [BitConverter]::ToUInt32($info, 40)        # nNumberOfLinks
+            if ($attributes -band (16 + 1024)) {                # DIRECTORY | REPARSE_POINT
+                $reason = '{0} e um link, ponto de reparse ou pasta (conferido pelo arquivo aberto).' -f $Path
+            }
+            elseif ($links -ne 1) {
+                $reason = '{0} tem {1} nomes (hard link); o arquivo de teste precisa ter um unico nome.' -f $Path, $links
+            }
+            else {
+                $chars = $k32::GetFinalPathNameByHandleW($handle, $pathBuf, [uint32]($pathBuf.Length / 2), [uint32]0)
+                if ($chars -eq 0 -or $chars -ge ($pathBuf.Length / 2)) {
+                    $reason = 'nao foi possivel obter o caminho real de {0} pelo arquivo aberto.' -f $Path
+                }
+                else {
+                    $final = [System.Text.Encoding]::Unicode.GetString($pathBuf, 0, [int]$chars * 2)
+                    if ($final.StartsWith('\\?\') -and -not $final.StartsWith('\\?\UNC\')) { $final = $final.Substring(4) }
+                    if (-not [string]::Equals($final, $Path, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $reason = '{0} nao e o arquivo esperado: o caminho real e {1} (pasta acessada por juncao, link ou unidade substituta).' -f $Path, $final
+                    }
+                }
+            }
+        }
+        if (-not $reason) { $owned = $true }
+    }
+    finally {
+        if (-not $owned) { $handle.Dispose() }
+    }
+    if ($reason) { Stop-WithError ('-NoRealEnv: ' + $reason) }
+    $handle
+}
+
+# -NoRealEnv: so confere (abre, confere pelo handle e fecha).
+function Test-NoRealEnvFile([string]$Path) {
+    $handle = Open-NoRealEnvFile $Path
+    $handle.Dispose()
+}
+
+# -NoRealEnv: le o .env.test autorizado UMA vez, pelo MESMO handle em que foi
+# conferido (UTF-8, BOM detectado). Devolve as linhas.
+# Cada recurso fecha o de baixo uma unica vez: o StreamReader fecha o
+# FileStream, e o FileStream fecha o handle. O finally descarta so o recurso
+# mais externo que chegou a ser criado.
+function Read-NoRealEnvFile([string]$Path) {
+    $handle = Open-NoRealEnvFile $Path
+    $stream = $null
+    $reader = $null
+    try {
+        $stream = New-Object System.IO.FileStream($handle, [System.IO.FileAccess]::Read)
+        $reader = New-Object System.IO.StreamReader($stream, (New-Object System.Text.UTF8Encoding($false)), $true)
+        $text = $reader.ReadToEnd()
+    }
+    finally {
+        if ($null -ne $reader) { $reader.Dispose() }      # fecha o stream e o handle
+        elseif ($null -ne $stream) { $stream.Dispose() }  # fecha o handle
+        else { $handle.Dispose() }                        # o FileStream nao chegou a existir
+    }
+    , [regex]::Split($text, "\r\n|\n|\r")
+}
+
+# -NoRealEnv: confere a linha de contadores que scripts\env_guard.py imprime ao
+# fim da validacao. Exige exatamente uma linha, no formato exato, com todos os
+# contadores em zero. Devolve $null se tudo certo, senao o motivo.
+function Test-GuardReport([object[]]$Output) {
+    $names = @('dotenv', 'arquivo', 'processo', 'rede', 'erro_hook')
+    $lines = @($Output | Where-Object { $_ -like 'ENV_GUARD v*' })
+    if ($lines.Count -ne 1) {
+        return ('a protecao do modo de teste nao confirmou a validacao ({0} linhas de contadores; esperada 1).' -f $lines.Count)
+    }
+    $m = [regex]::Match($lines[0], '^ENV_GUARD v1 dotenv=(\d+) arquivo=(\d+) processo=(\d+) rede=(\d+) erro_hook=(\d+)$')
+    if (-not $m.Success) {
+        return 'a protecao do modo de teste devolveu uma linha de contadores invalida.'
+    }
+    $failed = @()
+    for ($i = 0; $i -lt $names.Count; $i++) {
+        if ($m.Groups[$i + 1].Value -ne '0') { $failed += ('{0}={1}' -f $names[$i], $m.Groups[$i + 1].Value) }
+    }
+    if ($failed.Count -gt 0) {
+        return ('a protecao do modo de teste bloqueou tentativas proibidas durante a validacao: {0}.' -f ($failed -join ', '))
+    }
+    $null
+}
+
 Write-Host '=== Jack: backend de TESTE (jack_test) ===' -ForegroundColor Cyan
+
+if ($NoRealEnv) {
+    if ($PSBoundParameters.ContainsKey('RealEnvFile') -or $PSBoundParameters.ContainsKey('DotenvCallers')) {
+        Stop-WithError '-NoRealEnv nao aceita -RealEnvFile nem -DotenvCallers (com -NoRealEnv o .env real nunca e lido).'
+    }
+    $EnvFile = Resolve-NoRealEnvFile $EnvFile $BackendDir
+    Test-NoRealEnvFile $EnvFile
+}
 
 # 1. Arquivo de ambiente
 if (-not (Test-Path -LiteralPath $EnvFile -PathType Leaf)) {
@@ -151,7 +414,8 @@ foreach ($name in @('PYTHONPATH', 'PYTHONHOME')) {
 }
 
 # 2. Variaveis obrigatorias
-$vars = Read-EnvFile $EnvFile
+if ($NoRealEnv) { $vars = Read-EnvFile $EnvFile -Lines (Read-NoRealEnvFile $EnvFile) }
+else { $vars = Read-EnvFile $EnvFile }
 if (-not $vars.Contains('JACK_ENV') -or $vars['JACK_ENV'].Trim().ToLowerInvariant() -ne 'test') {
     Stop-WithError 'o arquivo de ambiente precisa conter JACK_ENV=test.'
 }
@@ -250,43 +514,48 @@ if len(texts) > 1:
     os.environ.update(terminal)
 print("RESULT:" + ("igual" if test in values else "diferente"))
 '@
-$savedPreference = $ErrorActionPreference
-$ErrorActionPreference = 'Continue'
-$env:JACK_CHECK_REAL_ENV = $RealEnvFile
-$env:JACK_CHECK_DOTENV_CALLERS = $DotenvCallers
-$env:JACK_CHECK_TEST_JWT = $testJwt
-try {
-    $jwtOut = $jwtCheck | & $Python -I -W ignore - 2>&1 | ForEach-Object { "$_" }
-    $jwtCode = $LASTEXITCODE
+if ($NoRealEnv) {
+    Write-Host 'AVISO: -NoRealEnv: JWT_SECRET_KEY NAO foi comparado com o .env real (que nao e lido neste modo); confira que o segredo de teste e proprio e aleatorio.' -ForegroundColor Yellow
 }
-finally {
-    Remove-Item env:JACK_CHECK_REAL_ENV, env:JACK_CHECK_DOTENV_CALLERS, env:JACK_CHECK_TEST_JWT -ErrorAction SilentlyContinue
-    $ErrorActionPreference = $savedPreference
-}
-$jwtResult = @($jwtOut | Where-Object { $_ -like 'RESULT:*' }) | Select-Object -Last 1
-$jwtError = @($jwtOut | Where-Object { $_ -like 'ERRO:*' }) | Select-Object -Last 1
-$jwtFiles = @($jwtOut | Where-Object { $_ -like 'FILE:*' } | ForEach-Object { $_.Substring(5) })
-if ($jwtError) {
-    Stop-WithError ('nao foi possivel comparar JWT_SECRET_KEY com o ambiente real: {0}' -f $jwtError.Substring(5))
-}
-if ($jwtCode -ne 0 -or -not $jwtResult) {
-    Stop-WithError ('nao foi possivel comparar JWT_SECRET_KEY com o ambiente real (codigo {0}).' -f $jwtCode)
-}
-if ($jwtResult -eq 'RESULT:ausente') {
-    if ($RealEnvFile) {
-        $where = 'arquivo do ambiente real nao encontrado ({0})' -f $RealEnvFile
+else {
+    $savedPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $env:JACK_CHECK_REAL_ENV = $RealEnvFile
+    $env:JACK_CHECK_DOTENV_CALLERS = $DotenvCallers
+    $env:JACK_CHECK_TEST_JWT = $testJwt
+    try {
+        $jwtOut = $jwtCheck | & $Python -I -W ignore - 2>&1 | ForEach-Object { "$_" }
+        $jwtCode = $LASTEXITCODE
     }
-    else {
-        $where = 'nenhum .env encontrado pela mesma busca do load_dotenv() do backend (a partir de {0}, subindo ate a raiz do disco)' -f
-            ((@($DotenvCallers.Split(';') | Where-Object { $_ } | ForEach-Object { Split-Path $_ -Parent }) | Select-Object -Unique) -join ', ')
+    finally {
+        Remove-Item env:JACK_CHECK_REAL_ENV, env:JACK_CHECK_DOTENV_CALLERS, env:JACK_CHECK_TEST_JWT -ErrorAction SilentlyContinue
+        $ErrorActionPreference = $savedPreference
     }
-    Write-Host ('AVISO: {0}. JWT_SECRET_KEY NAO foi comparado com o ambiente real; confira manualmente que o segredo de teste e diferente.' -f $where) -ForegroundColor Yellow
-}
-if ($jwtResult -eq 'RESULT:igual') {
-    Stop-WithError ('JWT_SECRET_KEY do arquivo de teste e igual a do ambiente real ({0}). Use um segredo diferente.' -f ($jwtFiles -join ', '))
-}
-if ($jwtFiles.Count -gt 0) {
-    Write-Host ('JWT_SECRET_KEY comparado com: {0}' -f ($jwtFiles -join ', '))
+    $jwtResult = @($jwtOut | Where-Object { $_ -like 'RESULT:*' }) | Select-Object -Last 1
+    $jwtError = @($jwtOut | Where-Object { $_ -like 'ERRO:*' }) | Select-Object -Last 1
+    $jwtFiles = @($jwtOut | Where-Object { $_ -like 'FILE:*' } | ForEach-Object { $_.Substring(5) })
+    if ($jwtError) {
+        Stop-WithError ('nao foi possivel comparar JWT_SECRET_KEY com o ambiente real: {0}' -f $jwtError.Substring(5))
+    }
+    if ($jwtCode -ne 0 -or -not $jwtResult) {
+        Stop-WithError ('nao foi possivel comparar JWT_SECRET_KEY com o ambiente real (codigo {0}).' -f $jwtCode)
+    }
+    if ($jwtResult -eq 'RESULT:ausente') {
+        if ($RealEnvFile) {
+            $where = 'arquivo do ambiente real nao encontrado ({0})' -f $RealEnvFile
+        }
+        else {
+            $where = 'nenhum .env encontrado pela mesma busca do load_dotenv() do backend (a partir de {0}, subindo ate a raiz do disco)' -f
+                ((@($DotenvCallers.Split(';') | Where-Object { $_ } | ForEach-Object { Split-Path $_ -Parent }) | Select-Object -Unique) -join ', ')
+        }
+        Write-Host ('AVISO: {0}. JWT_SECRET_KEY NAO foi comparado com o ambiente real; confira manualmente que o segredo de teste e diferente.' -f $where) -ForegroundColor Yellow
+    }
+    if ($jwtResult -eq 'RESULT:igual') {
+        Stop-WithError ('JWT_SECRET_KEY do arquivo de teste e igual a do ambiente real ({0}). Use um segredo diferente.' -f ($jwtFiles -join ', '))
+    }
+    if ($jwtFiles.Count -gt 0) {
+        Write-Host ('JWT_SECRET_KEY comparado com: {0}' -f ($jwtFiles -join ', '))
+    }
 }
 if ([Environment]::GetEnvironmentVariable('JWT_SECRET_KEY', 'Process') -ceq $testJwt) {
     Stop-WithError 'JWT_SECRET_KEY do arquivo de teste e igual a ja definida neste terminal (provavelmente a do ambiente real). Use um segredo diferente.'
@@ -323,16 +592,48 @@ if not database.is_test_env() or url.database != database.REQUIRED_TEST_DATABASE
     sys.exit(2)
 print("OK:{0}|{1}|{2}|{3}".format(url.database, url.host or "localhost", url.port or 3306, url.username or "-"))
 '@
+    # -NoRealEnv: primeiras linhas executadas na validacao. Instalam
+    # scripts\env_guard.py (recusa .env*, processos e conexoes; imprime os
+    # contadores ao terminar) ANTES de o backend entrar no sys.path.
+    $GuardPrefix = @'
+import os, sys
+_scripts = os.environ.pop("JACK_GUARD_SCRIPTS")
+_backend = os.environ.pop("JACK_GUARD_BACKEND")
+sys.path.insert(0, _scripts)
+import env_guard
+sys.path.remove(_scripts)
+env_guard.install(block_network=True, report=True)
+sys.path.insert(0, _backend)
+
+'@
     # stderr do Python nao pode virar erro terminal do PowerShell 5.1
     $savedPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
         # Codigo via stdin ("python -"): o PowerShell 5.1 remove aspas duplas
         # de argumentos passados a programas externos (python -c quebraria).
-        $out = $check | & $Python -W ignore - 2>&1 | ForEach-Object { "$_" }
-        $code = $LASTEXITCODE
+        if ($NoRealEnv) {
+            # -I: sem PYTHONPATH, PYTHONSTARTUP, site do usuario nem pasta
+            # atual; as primeiras linhas executadas instalam a protecao (que
+            # encerra o processo se app ou dotenv ja estiverem carregados).
+            $env:JACK_GUARD_SCRIPTS = $PSScriptRoot
+            $env:JACK_GUARD_BACKEND = $BackendDir
+            try {
+                $out = ($GuardPrefix + $check) | & $Python -I -B -W ignore - 2>&1 | ForEach-Object { "$_" }
+                $code = $LASTEXITCODE
+            }
+            finally { Remove-Item env:JACK_GUARD_SCRIPTS, env:JACK_GUARD_BACKEND -ErrorAction SilentlyContinue }
+        }
+        else {
+            $out = $check | & $Python -W ignore - 2>&1 | ForEach-Object { "$_" }
+            $code = $LASTEXITCODE
+        }
     }
     finally { $ErrorActionPreference = $savedPreference }
+    if ($NoRealEnv) {
+        $guardProblem = Test-GuardReport $out
+        if ($guardProblem) { Stop-WithError $guardProblem }
+    }
     $line = @($out | Where-Object { $_ -like 'OK:*' -or $_ -like 'ERRO:*' }) | Select-Object -Last 1
     if ($code -ne 0 -or -not $line -or -not $line.StartsWith('OK:')) {
         $msg = if ($line) { $line.Substring(5) } else { 'falha ao validar a configuracao do banco (codigo ' + $code + ').' }
@@ -340,6 +641,9 @@ print("OK:{0}|{1}|{2}|{3}".format(url.database, url.host or "localhost", url.por
     }
     $parts = $line.Substring(3).Split('|')
     Write-Host ('Banco de destino: {0} em {1}:{2} (usuario {3}) - verificado sem conectar' -f $parts[0], $parts[1], $parts[2], $parts[3]) -ForegroundColor Green
+    if ($NoRealEnv) {
+        Write-Host 'Protecao do modo de teste: 0 chamadas ao dotenv, 0 aberturas de .env, 0 processos, 0 conexoes, 0 erros (validacao)' -ForegroundColor Green
+    }
 
     # 5. Porta livre (evita conflito com o backend do ambiente real)
     $listening = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
@@ -359,8 +663,19 @@ print("OK:{0}|{1}|{2}|{3}".format(url.database, url.host or "localhost", url.por
     Write-Host ''
     Write-Host ('Iniciando o backend de TESTE em http://127.0.0.1:{0} (Ctrl+C para encerrar)...' -f $Port) -ForegroundColor Yellow
     $ErrorActionPreference = 'Continue'   # logs do uvicorn vao para stderr
-    & $Python -m uvicorn app.main:app --host 127.0.0.1 --port $Port
-    $exitCode = $LASTEXITCODE
+    if ($NoRealEnv) {
+        # Protecao instalada antes de importar uvicorn e o backend; host,
+        # reload, workers e env_file fixos dentro do script.
+        & $Python -I -B (Join-Path $PSScriptRoot 'guarded_uvicorn.py') --port $Port
+        $exitCode = $LASTEXITCODE
+        if ($exitCode -eq 78) {
+            Write-Host 'RECUSADO: a protecao do modo de teste bloqueou uma tentativa proibida e encerrou o backend.' -ForegroundColor Red
+        }
+    }
+    else {
+        & $Python -m uvicorn app.main:app --host 127.0.0.1 --port $Port
+        $exitCode = $LASTEXITCODE
+    }
 }
 finally {
     Pop-Location

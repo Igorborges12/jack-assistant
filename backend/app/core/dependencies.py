@@ -7,11 +7,14 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt.exceptions import InvalidTokenError
 from sqlalchemy.orm import Session
 
+from app.core.env_mode import dotenv_allowed
 from app.db.database import get_db
 from app.models.user import User
 
 
-load_dotenv()
+# Com JACK_ENV=test (ambiente do processo) nenhum .env e procurado nem lido.
+if dotenv_allowed():
+    load_dotenv()
 
 JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY")
 JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")

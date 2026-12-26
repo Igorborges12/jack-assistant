@@ -7,6 +7,8 @@ from sqlalchemy import create_engine
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.orm import declarative_base, sessionmaker
 
+from app.core.env_mode import dotenv_allowed
+
 
 # ---------------------------------------------------------------------------
 # Proteção do ambiente de teste
@@ -127,7 +129,9 @@ def validate_test_database_url(raw_url: Optional[str]) -> URL:
     return url
 
 
-load_dotenv()
+# Com JACK_ENV=test (ambiente do processo) nenhum .env e procurado nem lido.
+if dotenv_allowed():
+    load_dotenv()
 
 # Prioriza a URL completa quando estiver configurada.
 # Utilizada futuramente no GitHub Actions e na nuvem.

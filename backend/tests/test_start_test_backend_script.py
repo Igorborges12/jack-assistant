@@ -54,11 +54,11 @@ def run_check(tmp_path, content, port=None, name=".env.test", real_env=None, inh
     (padrão: JWT diferente do de teste), então essa etapa não lê nenhum .env
     real.
 
-    Validação do banco: o script importa app.db.database num processo filho, e
-    o load_dotenv() desse módulo PODE LER o backend/.env real (só leitura; as
-    variáveis que o script já definiu não são sobrescritas). Nada é escrito
-    nesse arquivo e nenhuma conexão com o MySQL é aberta: create_engine não
-    conecta e a URL aponta para 127.0.0.1:1.
+    Validação do banco: o script importa app.db.database num processo filho
+    com JACK_ENV=test já definido; nesse modo o backend não procura nem lê
+    nenhum .env (app/core/env_mode.py, coberto por tests/test_env_isolation.py).
+    Nenhuma conexão com o MySQL é aberta: create_engine não conecta e a URL
+    aponta para 127.0.0.1:1.
 
     O ambiente do filho não herda JACK_ENV/DATABASE_URL/JWT_SECRET_KEY/
     PYTHONPATH/PYTHONHOME do pytest."""
@@ -720,3 +720,289 @@ def test_launcher_refuses_non_local_hosts(tmp_path, host):
     assert code == 1, out
     assert "precisa ser o MySQL local" in out
     assert "Banco de destino" not in out
+
+
+# ------------------------------------------------------------- -NoRealEnv
+#
+# Sempre num backend FALSO em tmp_path: copia do launcher e dos scripts da
+# protecao, um app/db/database.py falso (sem SQLAlchemy, sem conexao) e uma
+# copia do python.exe do venv com o pyvenv.cfg (o mesmo Python, sem junction
+# para o venv real). O launcher real nunca roda com -NoRealEnv aqui, entao o
+# backend/.env.test real nunca e lido. Nenhum .env real existe nessa arvore.
+
+FAKE_DATABASE_OK = """
+import os
+class _Url:
+    database = "jack_test"; host = "localhost"; port = 3306; username = "jack_test_app"
+class _Engine:
+    url = _Url()
+engine = _Engine()
+REQUIRED_TEST_DATABASE = "jack_test"
+def is_test_env():
+    return (os.environ.get("JACK_ENV") or "").strip().lower() == "test"
+"""
+
+NOREALENV_VALID = f"JACK_ENV=test\nDATABASE_URL={BASE}/jack_test\nJWT_SECRET_KEY={JWT}\n"
+
+
+def make_fake_backend(tmp_path, database_code=FAKE_DATABASE_OK, env_content=NOREALENV_VALID):
+    backend = tmp_path / "proj" / "backend"
+    scripts = backend / "scripts"
+    scripts.mkdir(parents=True)
+    for name in ("start-test-backend.ps1", "env_guard.py", "guarded_uvicorn.py"):
+        shutil.copyfile(SCRIPT.parent / name, scripts / name)
+    (backend / "app" / "db").mkdir(parents=True)
+    (backend / "app" / "db" / "database.py").write_text(database_code, encoding="utf-8")
+    real_venv = SCRIPT.parents[1] / "venv"
+    (backend / "venv" / "Scripts").mkdir(parents=True)
+    shutil.copyfile(real_venv / "Scripts" / "python.exe", backend / "venv" / "Scripts" / "python.exe")
+    shutil.copyfile(real_venv / "pyvenv.cfg", backend / "venv" / "pyvenv.cfg")
+    if env_content is not None:
+        (backend / ".env.test").write_text(env_content, encoding="utf-8")
+    return backend
+
+
+def run_norealenv(backend, *args, cwd=None, inherited_jwt=None):
+    env = child_environment()
+    if inherited_jwt is not None:
+        env["JWT_SECRET_KEY"] = inherited_jwt
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+         "-File", str(backend / "scripts" / "start-test-backend.ps1"),
+         "-NoRealEnv", "-Port", str(free_port()), "-CheckOnly", *args],
+        capture_output=True, text=True, timeout=120, env=env, cwd=str(cwd or backend),
+    )
+    out = result.stdout + result.stderr
+    for secret in (SECRET, JWT, REAL_JWT):
+        assert secret not in out, "o script exibiu um valor secreto"
+    return result.returncode, out
+
+
+def test_norealenv_valid_config_passes_without_reading_real_env(tmp_path):
+    backend = make_fake_backend(tmp_path)
+    code, out = run_norealenv(backend)
+    assert code == 0, out
+    assert "Banco de destino: jack_test" in out
+    assert "Protecao do modo de teste: 0 chamadas ao dotenv, 0 aberturas de .env, 0 processos, 0 conexoes, 0 erros" in out
+    assert "AVISO: -NoRealEnv" in out
+    assert "JWT_SECRET_KEY comparado com:" not in out   # comparacao com o .env real nao executada
+    assert "NAO foi iniciado" in out
+
+
+@pytest.mark.parametrize("form", ["padrao", "relativo", "barras", "maiusculas"])
+def test_norealenv_accepts_the_authorized_env_file_in_any_form(tmp_path, form):
+    backend = make_fake_backend(tmp_path)
+    full = str(backend / ".env.test")
+    args, cwd = {
+        "padrao": ((), None),
+        "relativo": (("-EnvFile", "..\\.env.test"), backend / "scripts"),
+        "barras": (("-EnvFile", full.replace("\\", "/")), None),
+        "maiusculas": (("-EnvFile", full.upper()), None),
+    }[form]
+    code, out = run_norealenv(backend, *args, cwd=cwd)
+    assert code == 0, out
+    assert "Banco de destino: jack_test" in out
+
+
+def norealenv_refused_paths(backend, tmp_path):
+    full = str(backend / ".env.test")
+    other = tmp_path / "outra"
+    other.mkdir(exist_ok=True)
+    (other / ".env.test").write_text(NOREALENV_VALID, encoding="utf-8")
+    return {
+        "outra_pasta": (str(other / ".env.test"), "precisa ser exatamente"),
+        "til": (str(backend) + "\\~\\..\\.env.test", "caracteres nao permitidos"),
+        "prefixo_longo": ("\\\\?\\" + full, "prefixo"),
+        "prefixo_dispositivo": ("\\\\.\\" + full, "prefixo"),
+        "rede": ("\\\\localhost\\C$" + full[2:], "prefixo"),
+        "raiz_sem_unidade": (full[2:], "raiz sem letra de unidade"),
+        "fluxo": (full + ":x", "dois-pontos"),
+        "fluxo_data": (full + "::$DATA", "dois-pontos"),
+        "relativo_a_unidade": (full[:2] + "proj\\backend\\.env.test", "dois-pontos"),
+        "ponto_final": (full + ".", "ponto ou espaco"),
+        "espaco_final": (full + " ", "ponto ou espaco"),
+        "outro_nome": (str(backend / "env.test"), "precisa ser exatamente"),
+        "env_real": (str(backend / ".env"), "precisa ser exatamente"),
+        "env_local": (str(backend / ".env.local"), "precisa ser exatamente"),
+    }
+
+
+@pytest.mark.parametrize("case", [
+    "outra_pasta", "til", "prefixo_longo", "prefixo_dispositivo", "rede", "raiz_sem_unidade", "fluxo",
+    "fluxo_data", "relativo_a_unidade", "ponto_final", "espaco_final", "outro_nome", "env_real", "env_local",
+])
+def test_norealenv_refuses_any_other_env_file(tmp_path, case):
+    backend = make_fake_backend(tmp_path)
+    path, expected = norealenv_refused_paths(backend, tmp_path)[case]
+    code, out = run_norealenv(backend, "-EnvFile", path)
+    assert code == 1, out
+    assert "RECUSADO" in out and expected in out
+    assert "Banco de destino" not in out and "Variaveis carregadas" not in out
+
+
+@pytest.mark.parametrize("case", ["env_test_e_o_segundo_nome", "segundo_nome_criado_depois"])
+def test_norealenv_refuses_hard_linked_env_test(tmp_path, case):
+    """NumberOfLinks e lido pelo handle aberto: recusa o .env.test que e
+    segundo nome de outro arquivo e o .env.test que ganhou um segundo nome."""
+    other = tmp_path / "outro_nome.txt"
+    if case == "env_test_e_o_segundo_nome":
+        backend = make_fake_backend(tmp_path, env_content=None)
+        other.write_text(NOREALENV_VALID, encoding="utf-8")
+        os.link(str(other), str(backend / ".env.test"))
+    else:
+        backend = make_fake_backend(tmp_path)
+        os.link(str(backend / ".env.test"), str(other))
+    code, out = run_norealenv(backend)
+    assert code == 1, out
+    assert "tem 2 nomes (hard link)" in out and "unico nome" in out
+    assert "Variaveis carregadas" not in out
+
+
+def test_norealenv_refuses_symlinked_env_test(tmp_path):
+    backend = make_fake_backend(tmp_path, env_content=None)
+    target = tmp_path / "alvo.txt"
+    target.write_text(NOREALENV_VALID, encoding="utf-8")
+    try:
+        os.symlink(str(target), str(backend / ".env.test"))
+    except OSError as exc:
+        pytest.skip(f"criar link simbolico exige privilegio nesta maquina ({exc.winerror})")
+    code, out = run_norealenv(backend)
+    assert code == 1, out
+    assert "link" in out and "Variaveis carregadas" not in out
+
+
+@pytest.mark.parametrize("kind", ["juncao", "pasta"])
+def test_norealenv_refuses_reparse_point_or_folder_env_test(tmp_path, kind):
+    """Juncao (ponto de reparse que nao exige privilegio) ou pasta no lugar do
+    .env.test: sem FILE_FLAG_BACKUP_SEMANTICS a abertura falha (acesso negado)
+    e o launcher recusa. O alvo da juncao e uma pasta vazia em tmp_path."""
+    import _winapi
+    backend = make_fake_backend(tmp_path, env_content=None)
+    if kind == "juncao":
+        target = tmp_path / "alvo_juncao"
+        target.mkdir()
+        _winapi.CreateJunction(str(target), str(backend / ".env.test"))
+    else:
+        (backend / ".env.test").mkdir()
+    code, out = run_norealenv(backend)
+    assert code == 1, out
+    assert "nao pode ser aberto como arquivo comum" in out and "pasta, juncao" in out
+    assert "Variaveis carregadas" not in out
+
+
+def test_norealenv_refuses_backend_reached_through_a_junction(tmp_path):
+    """O launcher e executado por um caminho que passa por uma juncao acima do
+    backend: o caminho real obtido pelo handle difere do esperado."""
+    import _winapi
+    backend = make_fake_backend(tmp_path)
+    shortcut = tmp_path / "atalho"
+    _winapi.CreateJunction(str(backend.parent), str(shortcut))
+    code, out = run_norealenv(shortcut / "backend")
+    assert code == 1, out
+    assert "nao e o arquivo esperado" in out and str(backend / ".env.test").lower() in out.lower()
+    assert "Variaveis carregadas" not in out
+
+
+def test_norealenv_refuses_env_test_open_for_writing(tmp_path):
+    """Outro processo (aqui, o proprio pytest) com o .env.test aberto para
+    escrita: o compartilhamento so de leitura do launcher falha (erro 32)."""
+    backend = make_fake_backend(tmp_path)
+    with open(str(backend / ".env.test"), "a", encoding="utf-8"):
+        code, out = run_norealenv(backend)
+    assert code == 1, out
+    assert "aberto por outro programa para escrita ou exclusao (erro 32)" in out
+    assert "Variaveis carregadas" not in out
+
+
+@pytest.mark.parametrize("encoding,newline", [("utf-8-sig", "\n"), ("utf-8-sig", "\r\n"), ("utf-8", "\r\n")])
+def test_norealenv_reads_env_test_with_or_without_bom(tmp_path, encoding, newline):
+    backend = make_fake_backend(tmp_path, env_content=None)
+    (backend / ".env.test").write_bytes(NOREALENV_VALID.replace("\n", newline).encode(encoding))
+    code, out = run_norealenv(backend)
+    assert code == 0, out
+    assert "Banco de destino: jack_test" in out
+
+
+def test_norealenv_reads_only_through_the_checked_handle():
+    """Estatico: o arquivo nao e conferido nem lido pelo nome (Get-Item,
+    GetAttributes, File.Open) e nada e compilado com Add-Type (csc.exe)."""
+    script = SCRIPT.read_text(encoding="ascii")
+    code = "\n".join(line for line in script.splitlines() if not line.lstrip().startswith("#"))
+    for forbidden in ("Add-Type", "Get-Item", "GetAttributes", "[System.IO.File]::Open(", "Assert-PlainEnvFile"):
+        assert forbidden not in code, forbidden
+    read_fn = script.split("function Read-NoRealEnvFile", 1)[1].split("\nfunction ", 1)[0]
+    assert "Open-NoRealEnvFile $Path" in read_fn
+    assert "New-Object System.IO.FileStream($handle" in read_fn
+    assert "FILE_FLAG_OPEN_REPARSE_POINT" in script and "nNumberOfLinks" in script
+
+
+@pytest.mark.parametrize("extra", [("-RealEnvFile", "x.env"), ("-DotenvCallers", "app\\db\\database.py")])
+def test_norealenv_refuses_real_env_options(tmp_path, extra):
+    backend = make_fake_backend(tmp_path)
+    code, out = run_norealenv(backend, *extra)
+    assert code == 1, out
+    assert "-NoRealEnv nao aceita -RealEnvFile nem -DotenvCallers" in out
+
+
+def test_norealenv_still_refuses_jwt_equal_to_terminal(tmp_path):
+    backend = make_fake_backend(tmp_path)
+    code, out = run_norealenv(backend, inherited_jwt=JWT)
+    assert code == 1, out
+    assert "igual a ja definida neste terminal" in out
+
+
+SWALLOWED = {
+    "arquivo": "try:\n    open(os.path.join(os.path.dirname(__file__), '..', '..', '.env'))\nexcept PermissionError:\n    pass\n",
+    "processo": "import subprocess\ntry:\n    subprocess.run(['cmd', '/c', 'exit'])\nexcept PermissionError:\n    pass\n",
+    "rede": "import socket\ns = socket.socket()\ntry:\n    s.connect(('127.0.0.1', 1))\nexcept PermissionError:\n    pass\n",
+    "dotenv": "try:\n    from dotenv import load_dotenv\n    load_dotenv()\nexcept Exception:\n    pass\n",
+}
+
+
+@pytest.mark.parametrize("category", sorted(SWALLOWED))
+def test_norealenv_refuses_when_a_blocked_attempt_was_swallowed(tmp_path, category):
+    """O modulo falso engole o PermissionError e a validacao em si passaria:
+    o launcher recusa pelo contador."""
+    backend = make_fake_backend(tmp_path, database_code=FAKE_DATABASE_OK + SWALLOWED[category])
+    code, out = run_norealenv(backend)
+    assert code == 1, out
+    assert f"bloqueou tentativas proibidas durante a validacao: {category}=1." in out
+    assert "Banco de destino" not in out
+
+
+@pytest.mark.parametrize("tamper,expected", [
+    ("import atexit, env_guard\natexit.unregister(env_guard._print_report)\n", "0 linhas de contadores"),
+    ("import atexit\natexit.register(lambda: print('ENV_GUARD v1 dotenv=0 arquivo=0 processo=0 rede=0 erro_hook=0'))\n",
+     "2 linhas de contadores"),
+    ("import atexit, env_guard\natexit.unregister(env_guard._print_report)\n"
+     "atexit.register(lambda: print('ENV_GUARD v1 dotenv=0 arquivo=0 processo=0'))\n", "linha de contadores invalida"),
+])
+def test_norealenv_refuses_missing_duplicated_or_malformed_report(tmp_path, tamper, expected):
+    backend = make_fake_backend(tmp_path, database_code=FAKE_DATABASE_OK + tamper)
+    code, out = run_norealenv(backend)
+    assert code == 1, out
+    assert expected in out
+    assert "Banco de destino" not in out
+
+
+def test_norealenv_compat_default_commands_unchanged():
+    """Sem -NoRealEnv o launcher executa exatamente os comandos de antes."""
+    script = SCRIPT.read_text(encoding="ascii")
+    assert '$jwtOut = $jwtCheck | & $Python -I -W ignore - 2>&1 | ForEach-Object { "$_" }' in script
+    assert '$out = $check | & $Python -W ignore - 2>&1 | ForEach-Object { "$_" }' in script
+    assert "& $Python -m uvicorn app.main:app --host 127.0.0.1 --port $Port" in script
+    assert "& $Python -I -B (Join-Path $PSScriptRoot 'guarded_uvicorn.py') --port $Port" in script
+
+
+def test_norealenv_compat_without_switch_still_compares_jwt(tmp_path):
+    """Sem -NoRealEnv: comparacao com o .env real (aqui, um arquivo falso via
+    -RealEnvFile) e nenhuma marca da protecao."""
+    code, out = run_check(tmp_path, f"JACK_ENV=test\nDATABASE_URL={BASE}/jack_test\nJWT_SECRET_KEY={JWT}\n")
+    assert code == 0, out
+    assert "JWT_SECRET_KEY comparado com:" in out
+    assert "Protecao do modo de teste" not in out and "ENV_GUARD" not in out and "-NoRealEnv" not in out
+
+
+def test_norealenv_new_scripts_are_ascii():
+    for name in ("start-test-backend.ps1", "env_guard.py", "guarded_uvicorn.py"):
+        assert all(b < 128 for b in (SCRIPT.parent / name).read_bytes()), name
